@@ -1,0 +1,14 @@
+.env
+data/*.sqlite
+data/*.sqlite-*
+data/runtime
+data/observations/
+data/context/ACTIVITY_LOG.md
+data/context/summaries_cache.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.pytest_cache/

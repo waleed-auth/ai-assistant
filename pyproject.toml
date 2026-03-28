@@ -1,0 +1,39 @@
+[project]
+name = "openclaw-setup"
+version = "0.1.0"
+description = "Local single-user workflow automation with Slack, OpenClaw, and MCP"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.13.3",
+    "fastapi>=0.135.1",
+    "httpx>=0.28.1",
+    "mcp>=1.26.0",
+    "openai>=2.29.0",
+    "pydantic>=2.12.5",
+    "pydantic-settings>=2.13.1",
+    "pygithub>=2.8.1",
+    "python-dotenv>=1.2.2",
+    "slack-bolt>=1.27.0",
+    "slack-sdk>=3.41.0",
+    "uvicorn>=0.42.0",
+    "watchdog>=6.0.0",
+]
+
+[project.scripts]
+dev-workflow = "openclaw_setup.bin.start_workflow_orchestrator:main"
+dev-mcp = "openclaw_setup.bin.start_custom_mcp:main"
+dev-slack = "openclaw_setup.bin.start_slack_ingest:main"
+dev-observations = "openclaw_setup.bin.start_observation_indexer:main"
+dev-activitywatch = "openclaw_setup.bin.start_activitywatch:main"
+dev-all = "openclaw_setup.bin.start_all:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0.2",
+    "pytest-asyncio>=1.3.0",
+]

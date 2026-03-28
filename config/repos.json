@@ -1,0 +1,101 @@
+[
+  {
+    "repo_id": "platform-aph",
+    "display_name": "Platform APH",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platform-aph",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platform-aph",
+    "enabled": true,
+    "checks": ["npm run lint", "npm run build"]
+  },
+  {
+    "repo_id": "platform-atm",
+    "display_name": "Platform ATM",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platform-atm",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platform-atm",
+    "enabled": true,
+    "checks": ["npm run lint", "npm run build"]
+  },
+  {
+    "repo_id": "platform-cgg",
+    "display_name": "Platform CGG",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platform-cgg",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platform-cgg",
+    "enabled": true,
+    "checks": ["npm run lint", "npm run build"]
+  },
+  {
+    "repo_id": "platform-crownpulse",
+    "display_name": "Platform CrownPulse",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platform-crownpulse",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platform-crownpulse",
+    "enabled": true,
+    "checks": ["npm run lint", "npm run build"]
+  },
+  {
+    "repo_id": "platform-root",
+    "display_name": "Platform Root",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platform-root",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platform-root",
+    "enabled": true,
+    "checks": ["npm run build"]
+  },
+  {
+    "repo_id": "platform-sih",
+    "display_name": "Platform SIH",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platform-sih",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platform-sih",
+    "enabled": true,
+    "checks": ["npm run lint", "npm run build"]
+  },
+  {
+    "repo_id": "platform-web",
+    "display_name": "Platform Web (Frontend)",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platform-web",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platform-web",
+    "enabled": true,
+    "checks": ["npm run lint", "npm run build"]
+  },
+  {
+    "repo_id": "intent-router",
+    "display_name": "Intent Router",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/platfrom-intent-router",
+    "git_remote": "origin",
+    "default_branch": "staging",
+    "staging_branch": "staging",
+    "github_repo": "scalecrx/platfrom-intent-router",
+    "enabled": true,
+    "checks": ["npm run build"]
+  },
+  {
+    "repo_id": "sdk",
+    "display_name": "Scale SDK",
+    "local_path": "/Users/waleed/Documents/authornate-company/scale-crx/sdk",
+    "git_remote": "origin",
+    "default_branch": "main",
+    "staging_branch": "main",
+    "github_repo": "scalecrx/sdk",
+    "enabled": true,
+    "checks": ["npm run build"]
+  }
+]
