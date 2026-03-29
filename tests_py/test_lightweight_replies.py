@@ -98,6 +98,45 @@ class TestClassifyLightweight:
         svc = self._svc()
         assert svc._classify_lightweight("what am I working on?") is None
 
+    def test_specific_time_question_is_not_treated_as_current_query(self):
+        svc = self._svc()
+        assert svc._is_current_query("what are you doing at 2:19 PM") is False
+
+
+class TestQueryIntentClassification:
+    def _svc(self) -> ContextService:
+        with tempfile.TemporaryDirectory() as d:
+            return ContextService(context_dir=d)
+
+    def test_explicit_time_forces_specific_time_intent(self):
+        svc = self._svc()
+        assert svc._classify_query_intent("what are you doing at 2:19 PM") == "specific_time_activity"
+
+    def test_lightweight_intents_still_work(self):
+        svc = self._svc()
+        assert svc._classify_query_intent("thanks") == "ack"
+        assert svc._classify_query_intent("who are you?") == "about_me"
+
+    def test_llm_can_choose_general_activity_for_ambiguous_message(self):
+        svc = self._svc()
+        mock_llm = MagicMock()
+        mock_response = MagicMock()
+        mock_response.output_text = '{"label":"general_activity","reason":"asking about work generally"}'
+        mock_llm.responses.create.return_value = mock_response
+        svc._llm = mock_llm
+
+        assert svc._classify_query_intent("what are you doing these days?") == "general_activity"
+
+    def test_latest_user_message_is_used_for_threaded_time_queries(self):
+        svc = self._svc()
+        threaded = (
+            "Previous messages in thread:\n"
+            "what are you doing at 2:19 PM\n\n"
+            "Latest message: what are you doing at 2:47 PM"
+        )
+        assert svc._latest_user_message(threaded) == "what are you doing at 2:47 PM"
+        assert svc._classify_query_intent(svc._latest_user_message(threaded)) == "specific_time_activity"
+
     def test_time_question_is_not_casual(self):
         svc = self._svc()
         assert svc._classify_lightweight("how much time did I spend on scale-crx?") is None
@@ -173,14 +212,21 @@ class TestAnswerQueryLightweightPath:
             svc = ContextService(context_dir=d)
             svc._llm = None
 
-            with patch.object(svc, "load_snapshot_via_mcp") as mock_mcp:
+            with patch.object(svc, "load_snapshot_via_mcp", new_callable=AsyncMock) as mock_mcp:
+                from openclaw_setup.services.workflow.context_service import ContextSnapshot
+                mock_mcp.return_value = ContextSnapshot(
+                    role="# ROLE\n\n- a backend engineer focused on automation",
+                    responsibilities="# RESPONSIBILITIES\n\n- building Slack workflow tooling",
+                    skills="# SKILL\n\n- Python, workflow automation",
+                )
                 result = await svc.answer_query("who are you?")
-                mock_mcp.assert_not_called()
-                assert "assistant" in result["answer"].lower()
+                mock_mcp.assert_called_once()
+                assert "backend engineer" in result["answer"].lower()
+                assert "slack workflow" in result["answer"].lower() or "automation" in result["answer"].lower()
 
     @pytest.mark.asyncio
     async def test_activity_question_still_loads_context(self):
-        """Real questions should still go through the full pipeline."""
+        """Current activity questions can use the direct observation path."""
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "ACTIVITY_LOG.md").write_text("# Activity\nWorking on auth")
             svc = ContextService(context_dir=d)
@@ -195,7 +241,7 @@ class TestAnswerQueryLightweightPath:
                 mock_mcp.return_value = ContextSnapshot(activity_log="Working on auth")
 
                 result = await svc.answer_query("what are you working on?")
-                mock_mcp.assert_called_once()
+                mock_mcp.assert_not_called()
                 assert len(result["answer"]) > 0
 
     @pytest.mark.asyncio
@@ -218,3 +264,33 @@ class TestAnswerQueryLightweightPath:
             # Should NOT contain RECENT ACTIVITY or TIME TRACKING
             assert "RECENT ACTIVITY" not in call_prompt
             assert "TIME TRACKING" not in call_prompt
+
+    @pytest.mark.asyncio
+    async def test_about_me_with_llm_uses_context_files_in_prompt(self):
+        with tempfile.TemporaryDirectory() as d:
+            svc = ContextService(context_dir=d)
+            mock_llm = MagicMock()
+            mock_response = MagicMock()
+            mock_response.output_text = "I'm a backend engineer focused on automation and Slack workflows."
+            mock_llm.responses.create.return_value = mock_response
+            svc._llm = mock_llm
+
+            from openclaw_setup.services.workflow.context_service import ContextSnapshot
+
+            with patch.object(
+                svc,
+                "load_snapshot_via_mcp",
+                new_callable=AsyncMock,
+                return_value=ContextSnapshot(
+                    role="# ROLE\n\n- Backend engineer",
+                    responsibilities="# RESPONSIBILITIES\n\n- Slack workflows",
+                    skills="# SKILL\n\n- Python automation",
+                ),
+            ):
+                result = await svc.answer_query("who are you?")
+
+            assert "backend engineer" in result["answer"].lower()
+            call_prompt = mock_llm.responses.create.call_args[1]["input"][0]["content"]
+            assert "ROLE:" in call_prompt
+            assert "RESPONSIBILITIES:" in call_prompt
+            assert "SKILLS:" in call_prompt

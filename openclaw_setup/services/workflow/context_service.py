@@ -1,6 +1,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,7 +12,7 @@ from ...shared.config import config
 from ...shared.logger import log, log_error
 from ...shared.utils import truncate
 from ..mcp.client import MCPClient
-from .time_service import TimeService
+from .time_service import ActivityMatch, TimeService
 
 
 @dataclass
@@ -64,11 +65,25 @@ class ContextService:
     async def answer_query(
         self, text: str, repo_summary: str | None = None
     ) -> dict[str, object]:
+        latest_message = self._latest_user_message(text)
+        intent = self._classify_query_intent(latest_message)
+
         # Fast path: casual/simple messages don't need the full context pipeline
-        casual = self._classify_lightweight(text)
+        casual = intent if intent in {"ack", "deferred", "greeting", "about_me"} else None
         if casual:
-            raw_answer = await self._generate_lightweight(text, casual)
+            snapshot = None
+            if casual == "about_me":
+                snapshot = await self.load_snapshot_via_mcp()
+            raw_answer = await self._generate_lightweight(text, casual, snapshot=snapshot)
             return {"answer": raw_answer, "refs": [], "screenshot": None}
+
+        activity_match = self._resolve_activity_match(latest_message, intent=intent)
+        if activity_match and intent in {"specific_time_activity", "current_activity"}:
+            return {
+                "answer": self._build_fact_based_activity_answer(latest_message, activity_match, intent),
+                "refs": [],
+                "screenshot": activity_match.screenshot_path,
+            }
 
         # Full path: load context for activity/work/time questions
         snapshot = await self.load_snapshot_via_mcp()
@@ -80,7 +95,14 @@ class ContextService:
                 "refs": [],
             }
 
-        raw_answer = await self._generate_response(text, snapshot, repo_summary, time_data)
+        activity_context, matched_screenshot = self._resolve_activity_context(latest_message, intent=intent)
+        raw_answer = await self._generate_response(
+            text,
+            snapshot,
+            repo_summary,
+            time_data,
+            activity_context=activity_context,
+        )
 
         # LLM decides if screenshot is relevant by including [SHOW_SCREENSHOT]
         show_ss = "[SHOW_SCREENSHOT]" in raw_answer
@@ -88,13 +110,180 @@ class ContextService:
 
         screenshot = None
         if show_ss:
-            screenshot = self._find_relevant_screenshot(text)
+            screenshot = matched_screenshot or self._find_relevant_screenshot(latest_message, intent=intent)
 
         return {
             "answer": answer,
             "refs": [],
             "screenshot": screenshot,
         }
+
+    def _resolve_activity_match(self, text: str, *, intent: str | None = None) -> ActivityMatch | None:
+        try:
+            if self._is_current_query(text, intent=intent):
+                return self._time_service.get_current_activity()
+            target_times = self._extract_target_time_candidates(text)
+            if target_times:
+                return self._time_service.find_activity_match(
+                    period=self._extract_period(text),
+                    target_times=target_times,
+                    query=text,
+                )
+        except Exception as exc:
+            log_error("context-service", "Activity match resolution failed", exc)
+        return None
+
+    def _build_fact_based_activity_answer(
+        self,
+        text: str,
+        match: ActivityMatch,
+        intent: str | None,
+    ) -> str:
+        from datetime import timedelta, timezone as tz
+
+        pkt_tz = tz(timedelta(hours=5))
+        event_dt = match.matched_event["_parsed_ts"].astimezone(pkt_tz)
+        event_time = event_dt.strftime("%-I:%M %p")
+        app = match.matched_event.get("app_name", "Unknown app")
+        title = (match.matched_event.get("window_title") or "").strip()
+
+        if intent == "current_activity":
+            opener = f"Right now, the latest snapshot is from {event_time}."
+        else:
+            requested = self._extract_target_time_candidates(text)
+            requested_label = requested[0] if requested else event_time
+            try:
+                hour, minute = requested_label.split(":")
+                requested_label = f"{int(hour) % 12 or 12}:{minute} {'PM' if int(hour) >= 12 else 'AM'}"
+            except Exception:
+                pass
+            if match.distance_seconds <= 60:
+                opener = f"Around {requested_label},"
+            else:
+                opener = f"Around {requested_label}, the closest snapshot I found was at {event_time}."
+
+        main_detail = self._describe_event_short(app, title)
+        nearby = self._nearby_activity_summary(match)
+        parts = [opener, main_detail]
+        if nearby:
+            parts.append(nearby)
+        return " ".join(part.strip() for part in parts if part.strip())
+
+    def _describe_event_short(self, app: str, title: str) -> str:
+        normalized = self._normalize_activity_label(app, title)
+        if normalized:
+            return normalized
+        if not title:
+            return f"{app} was active."
+        if app in {"Code", "Cursor", "Codex", "Zed"}:
+            return f"{app} was active on \"{title}\"."
+        if app == "Google Chrome":
+            return f"Chrome was active on \"{title}\"."
+        if app == "Slack":
+            return f"Slack was open on \"{title}\"."
+        return f"{app} was active on \"{title}\"."
+
+    def _nearby_activity_summary(self, match: ActivityMatch) -> str:
+        matched_ts = match.matched_event["_parsed_ts"]
+        primary_label = self._nearby_label(
+            match.matched_event.get("app_name", ""),
+            (match.matched_event.get("window_title") or "").strip(),
+        )
+        seen: set[str] = set()
+        items: list[str] = []
+        for event in sorted(
+            match.nearby_events,
+            key=lambda ev: abs((ev["_parsed_ts"] - matched_ts).total_seconds()),
+        ):
+            if event is match.matched_event:
+                continue
+            app = event.get("app_name", "")
+            title = (event.get("window_title") or "").strip()
+            label = self._nearby_label(app, title)
+            if not app or not label or label in seen or label == primary_label:
+                continue
+            seen.add(label)
+            items.append(label)
+            if len(items) >= 2:
+                break
+        if not items:
+            return ""
+        if len(items) == 1:
+            return f"I also had {items[0]} nearby."
+        return f"I also had {items[0]} and {items[1]} nearby."
+
+    def _nearby_label(self, app: str, title: str) -> str:
+        normalized = self._normalize_activity_label(app, title, fragment=True)
+        if normalized:
+            return normalized
+        if app == "Google Chrome" and title:
+            return self._browser_fragment(title)
+        if app == "Slack" and title:
+            return "Slack open"
+        if app == "Codex":
+            return "Codex open"
+        if title:
+            return f'{app} on "{title}"'
+        return app
+
+    def _normalize_activity_label(self, app: str, title: str, *, fragment: bool = False) -> str:
+        title = title.strip()
+        screenshot_match = re.match(r"(screenshot_\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z\.png)\s+[—-]\s+(.+)", title)
+        if screenshot_match and app in {"Code", "Cursor", "Zed"}:
+            repo = screenshot_match.group(2).strip()
+            if fragment:
+                return f"VS Code reviewing a saved screenshot in {repo}"
+            return f"I had VS Code open reviewing a saved screenshot in {repo}."
+
+        if app in {"Code", "Cursor", "Zed"} and title:
+            parts = re.split(r"\s+[—-]\s+", title)
+            if len(parts) >= 2:
+                file_name = parts[0].strip()
+                repo = parts[-1].strip()
+                if fragment:
+                    return f'VS Code on "{file_name}" in {repo}'
+                return f'I had VS Code open on "{file_name}" in {repo}.'
+
+        if app == "Codex":
+            return "I had Codex open." if not fragment else "Codex open"
+
+        if app == "Slack":
+            channel = title.split(" - Slack")[0].strip() if title else ""
+            if channel:
+                return f'I had Slack open on "{channel}".' if not fragment else f'Slack on "{channel}"'
+            return "I had Slack open." if not fragment else "Slack open"
+
+        if app == "Google Chrome" and title:
+            if fragment:
+                return self._browser_fragment(title)
+            return self._browser_sentence(title)
+
+        return ""
+
+    def _browser_fragment(self, title: str) -> str:
+        cleaned = self._clean_browser_title(title)
+        if "youtube" in cleaned.lower():
+            return f'Chrome on a YouTube video: "{cleaned}"'
+        return f'Chrome on "{cleaned}"'
+
+    def _browser_sentence(self, title: str) -> str:
+        cleaned = self._clean_browser_title(title)
+        if "youtube" in cleaned.lower():
+            return f'I had Chrome open on a YouTube video: "{cleaned}".'
+        return f'I had Chrome open on "{cleaned}".'
+
+    def _clean_browser_title(self, title: str) -> str:
+        cleaned = re.sub(r"^\(\d+\)\s*", "", title).strip()
+        cleaned = cleaned.replace(" – Audio playing", "")
+        for suffix in (
+            " - Google Chrome – Waleed",
+            " – Google Chrome – Waleed",
+            " - Google Chrome",
+            " – Google Chrome",
+        ):
+            if cleaned.endswith(suffix):
+                cleaned = cleaned[: -len(suffix)].rstrip()
+        return cleaned.strip()
 
     def _classify_lightweight(self, text: str) -> str | None:
         """Detect messages that don't need the full context pipeline.
@@ -149,10 +338,77 @@ class ContextService:
 
         return None
 
-    async def _generate_lightweight(self, text: str, category: str) -> str:
+    def _latest_user_message(self, text: str) -> str:
+        """Extract the newest user message when thread context is embedded in the prompt text."""
+        if "Latest message: " in text:
+            return text.split("Latest message: ", 1)[-1].strip()
+        return text.strip()
+
+    def _classify_query_intent(self, text: str) -> str | None:
+        """Use deterministic time parsing first, then LLM for ambiguous intent routing."""
+        if self._extract_target_time_candidates(text):
+            return "specific_time_activity"
+
+        heuristic = self._classify_lightweight(text)
+        if heuristic:
+            return heuristic
+
+        if not self._llm:
+            return "current_activity" if self._is_current_query_heuristic(text) else None
+
+        prompt = f"""Classify this Slack message into exactly one label:
+- ack
+- deferred
+- greeting
+- about_me
+- current_activity
+- general_activity
+- other
+
+Guidance:
+- current_activity: asking what the user is doing now/currently/right now
+- general_activity: asking about work/activity but not explicitly "right now"
+- about_me: asking who the assistant/user is, role, capabilities, background
+- ack/deferred/greeting: casual small-talk
+- If a specific time is present, do not use current_activity
+
+Return ONLY valid JSON:
+{{"label":"one label","reason":"short reason"}}
+
+Message: {text}
+"""
+        try:
+            response = self._llm.responses.create(
+                model=config.vision_model,
+                reasoning={"effort": "low"},
+                input=[{"role": "user", "content": prompt}],
+            )
+            raw = (response.output_text or "").strip()
+            if raw.startswith("```"):
+                raw = raw.split("\n", 1)[1] if "\n" in raw else raw[3:]
+            if raw.endswith("```"):
+                raw = raw[:-3].strip()
+            if raw.startswith("json"):
+                raw = raw[4:].strip()
+            parsed = json.loads(raw)
+            label = str(parsed.get("label", "")).strip().lower()
+            if label in {"ack", "deferred", "greeting", "about_me", "current_activity", "general_activity", "other"}:
+                return label
+        except Exception as exc:
+            log_error("context-service", "Query intent classification failed", exc)
+
+        return "current_activity" if self._is_current_query_heuristic(text) else None
+
+    async def _generate_lightweight(
+        self,
+        text: str,
+        category: str,
+        *,
+        snapshot: ContextSnapshot | None = None,
+    ) -> str:
         """Generate a quick response without loading the full context pipeline."""
         if not self._llm:
-            return self._lightweight_fallback(category)
+            return self._lightweight_fallback(category, snapshot=snapshot)
 
         # Strip thread prefix
         msg = text
@@ -165,12 +421,9 @@ class ContextService:
 
         if category == "about_me":
             system_info = (
-                "You are Waleed's AI work assistant, integrated into Slack. "
-                "You can: track what Waleed is working on (activity, time spent, screenshots), "
-                "answer questions about his work, execute coding tasks in registered repos "
-                "(create branches, make changes, run tests, commit, push, create PRs), "
-                "create and manage Linear tickets, and give daily work summaries. "
-                "You respond as Waleed's assistant — helpful, concise, casual."
+                "Reply to an about-me question using only the provided private context files. "
+                "Do not invent identity details or capabilities that are not in the context. "
+                "Keep it short, natural, and first person."
             )
         else:
             system_info = (
@@ -178,9 +431,22 @@ class ContextService:
                 "Reply as yourself — short, casual, natural. First person."
             )
 
+        context_block = ""
+        if category == "about_me":
+            snapshot = snapshot or ContextSnapshot()
+            parts = []
+            if snapshot.role:
+                parts.append(f"ROLE:\n{truncate(snapshot.role, 700)}")
+            if snapshot.responsibilities:
+                parts.append(f"RESPONSIBILITIES:\n{truncate(snapshot.responsibilities, 700)}")
+            if snapshot.skills:
+                parts.append(f"SKILLS:\n{truncate(snapshot.skills, 700)}")
+            context_block = "\n\n".join(parts)
+
         prompt = f"""{system_info}
 
 Reply naturally to this casual message. Keep it very short (1 sentence max). Match their tone.
+{f"Private context:{chr(10)}{context_block}{chr(10)}" if context_block else ""}
 {f"Thread context:{chr(10)}{thread_context}{chr(10)}" if thread_context else ""}
 Their message: {msg}
 
@@ -192,12 +458,17 @@ Your reply:"""
                 reasoning={"effort": "low"},
                 input=[{"role": "user", "content": prompt}],
             )
-            return (response.output_text or "").strip() or self._lightweight_fallback(category)
+            return (response.output_text or "").strip() or self._lightweight_fallback(category, snapshot=snapshot)
         except Exception as exc:
             log_error("context-service", "Lightweight LLM failed", exc)
-            return self._lightweight_fallback(category)
+            return self._lightweight_fallback(category, snapshot=snapshot)
 
-    def _lightweight_fallback(self, category: str) -> str:
+    def _lightweight_fallback(
+        self,
+        category: str,
+        *,
+        snapshot: ContextSnapshot | None = None,
+    ) -> str:
         if category == "ack":
             return "Sounds good."
         if category == "deferred":
@@ -205,12 +476,33 @@ Your reply:"""
         if category == "greeting":
             return "Hey! What's up?"
         if category == "about_me":
-            return (
-                "I'm your AI work assistant — I track what you're working on, "
-                "answer questions about your activity and time, execute coding tasks, "
-                "create Linear tickets, and handle PRs. Just ask me anything."
-            )
+            summary = self._about_me_from_snapshot(snapshot)
+            if summary:
+                return summary
+            return "I’m your work assistant, and I can help with questions about your work, tickets, and what you’ve been doing."
         return "Got it."
+
+    def _about_me_from_snapshot(self, snapshot: ContextSnapshot | None) -> str:
+        if not snapshot:
+            return ""
+
+        snippets: list[str] = []
+        for block in (snapshot.role, snapshot.responsibilities, snapshot.skills):
+            if not block:
+                continue
+            for line in block.splitlines():
+                cleaned = line.strip().lstrip("-").strip()
+                if not cleaned or cleaned.startswith("#") or cleaned.startswith("##") or cleaned.startswith("_"):
+                    continue
+                snippets.append(cleaned)
+                if len(snippets) >= 2:
+                    break
+            if len(snippets) >= 2:
+                break
+
+        if not snippets:
+            return ""
+        return "I’m " + " ".join(snippets[:2])
 
     def _get_time_summary(self) -> dict | None:
         """Get today's time breakdown. Always included — LLM decides relevance."""
@@ -223,26 +515,41 @@ Your reply:"""
             log_error("context-service", "Time summary failed", exc)
             return None
 
-    def _find_relevant_screenshot(self, text: str) -> str | None:
+    def _find_relevant_screenshot(self, text: str, intent: str | None = None) -> str | None:
         """Find nearest screenshot, optionally matching a mentioned time."""
-        target_time = self._extract_target_time(text)
+        period = self._extract_period(text)
+        target_times = self._extract_target_time_candidates(text)
 
-        # For "current" queries with no explicit time, use the very latest screenshot
-        if not target_time and self._is_current_query(text):
-            target_time = None  # find_nearest_screenshot returns most recent when no target
+        if self._is_current_query(text, intent=intent):
+            match = self._time_service.get_current_activity()
+            if match and match.screenshot_path:
+                return match.screenshot_path
 
         try:
+            if not target_times and not self._is_current_query(text, intent=intent):
+                return self._time_service.find_nearest_screenshot(
+                    query=text,
+                    period=period,
+                    target_time=None,
+                )
+            match = self._time_service.find_activity_match(
+                period=period,
+                target_times=target_times or None,
+                query=text,
+            )
+            if match and match.screenshot_path:
+                return match.screenshot_path
             return self._time_service.find_nearest_screenshot(
-                query=None, period="today", target_time=target_time,
+                query=text,
+                period=period,
+                target_time=target_times[0] if target_times else None,
             )
         except Exception as exc:
             log_error("context-service", "Screenshot lookup failed", exc)
             return None
 
-    def _is_current_query(self, text: str) -> bool:
-        """Detect if the user is asking about current/live activity."""
+    def _is_current_query_heuristic(self, text: str) -> bool:
         lower = text.lower()
-        # "what are you doing", "what am I working on", "currently", "right now"
         current_phrases = (
             "right now", "currently", "at the moment", "rn",
             "what are you doing", "what am i doing", "what i am doing",
@@ -252,18 +559,31 @@ Your reply:"""
         )
         return any(p in lower for p in current_phrases)
 
+    def _is_current_query(self, text: str, intent: str | None = None) -> bool:
+        """Detect if the user is asking about current/live activity."""
+        if self._extract_target_time_candidates(text):
+            return False
+        if self._extract_period(text) != "today":
+            return False
+        if intent == "current_activity":
+            return True
+        if intent == "general_activity":
+            return False
+        return self._is_current_query_heuristic(text)
+
     def _get_current_events(self) -> str | None:
         """Fetch the most recent raw events (last 3 minutes) for live activity."""
-        from datetime import datetime, timedelta, timezone as tz
-        _PKT = tz(timedelta(hours=5))
-
         try:
-            now = datetime.now(tz.utc)
-            start = now - timedelta(minutes=3)
-            events = self._time_service._load_events(start, now)
-            if not events:
+            match = self._time_service.get_current_activity()
+            if not match:
                 return None
-            return self._format_events_for_llm(events, "CURRENT ACTIVITY (what is happening right now)", _PKT)
+            from datetime import timezone as tz, timedelta
+            pkt_tz = tz(timedelta(hours=5))
+            return self._format_events_for_llm(
+                match.nearby_events,
+                "CURRENT ACTIVITY (what is happening right now)",
+                pkt_tz,
+            )
         except Exception:
             return None
 
@@ -272,29 +592,73 @@ Your reply:"""
 
         Returns a formatted string of events, or None if no time mentioned.
         """
-        from datetime import datetime, timedelta, timezone as tz
-        _PKT = tz(timedelta(hours=5))
+        from datetime import timezone as tz, timedelta
+        pkt_tz = tz(timedelta(hours=5))
 
-        target_time = self._extract_target_time(text)
-        if not target_time:
+        target_times = self._extract_target_time_candidates(text)
+        if not target_times:
             return None
 
         try:
-            h, m = int(target_time.split(":")[0]), int(target_time.split(":")[1])
-            today_pkt = datetime.now(tz.utc).astimezone(_PKT).date()
-            target_dt = datetime.combine(today_pkt, datetime.min.time().replace(hour=h, minute=m), tzinfo=_PKT).astimezone(tz.utc)
-
-            # Load events in a 10-minute window around the target time
-            start = target_dt - timedelta(minutes=5)
-            end = target_dt + timedelta(minutes=5)
-            events = self._time_service._load_events(start, end)
-
-            if not events:
+            match = self._time_service.find_activity_match(
+                period=self._extract_period(text),
+                target_times=target_times,
+                query=text,
+            )
+            if not match:
                 return None
-
-            return self._format_events_for_llm(events, f"EVENTS AROUND {h:02d}:{m:02d} PKT (what was actually happening)", _PKT)
+            display_time = match.target_time.astimezone(pkt_tz).strftime("%H:%M") if match.target_time else "the requested time"
+            return self._format_events_for_llm(
+                match.nearby_events,
+                f"EVENTS AROUND {display_time} PKT (what was actually happening)",
+                pkt_tz,
+            )
         except Exception:
             return None
+
+    def _resolve_activity_context(self, text: str, *, intent: str | None = None) -> tuple[str | None, str | None]:
+        """Return the exact activity context block and screenshot chosen from the same matched record."""
+        try:
+            if self._is_current_query(text, intent=intent):
+                match = self._time_service.get_current_activity()
+                if not match:
+                    return None, None
+                from datetime import timezone as tz, timedelta
+                pkt_tz = tz(timedelta(hours=5))
+                return (
+                    self._format_events_for_llm(
+                        match.nearby_events,
+                        "CURRENT ACTIVITY (what is happening right now)",
+                        pkt_tz,
+                    ),
+                    match.screenshot_path,
+                )
+
+            target_times = self._extract_target_time_candidates(text)
+            if not target_times:
+                return None, None
+
+            match = self._time_service.find_activity_match(
+                period=self._extract_period(text),
+                target_times=target_times,
+                query=text,
+            )
+            if not match:
+                return None, None
+
+            from datetime import timezone as tz, timedelta
+            pkt_tz = tz(timedelta(hours=5))
+            display_time = match.target_time.astimezone(pkt_tz).strftime("%H:%M") if match.target_time else "the requested time"
+            return (
+                self._format_events_for_llm(
+                    match.nearby_events,
+                    f"EVENTS AROUND {display_time} PKT (what was actually happening)",
+                    pkt_tz,
+                ),
+                match.screenshot_path,
+            )
+        except Exception:
+            return None, None
 
     def _format_events_for_llm(self, events: list[dict], header: str, pkt_tz) -> str | None:
         """Aggregate raw events into a concise summary for the LLM.
@@ -370,34 +734,60 @@ Your reply:"""
 
         return "\n".join(lines) if len(lines) > 1 else None
 
-    def _extract_target_time(self, text: str) -> str | None:
-        """Extract HH:MM (24h PKT) from user message. Same logic as _find_relevant_screenshot."""
+    def _extract_target_time_candidates(self, text: str) -> list[str]:
+        """Extract candidate times in 24h PKT, keeping ambiguous hour inputs as both AM and PM."""
         lower = text.lower()
         m = re.search(r"(\d{1,2}):(\d{2})\s*(am|pm)", lower)
         if m:
             h, mn, ampm = int(m.group(1)), int(m.group(2)), m.group(3)
-            if ampm == "pm" and h != 12: h += 12
-            elif ampm == "am" and h == 12: h = 0
-            return f"{h:02d}:{mn:02d}"
+            if ampm == "pm" and h != 12:
+                h += 12
+            elif ampm == "am" and h == 12:
+                h = 0
+            return [f"{h:02d}:{mn:02d}"]
 
         m = re.search(r"(?<!\d)(\d{1,2})\s*(am|pm)", lower)
         if m and int(m.group(1)) <= 12:
             h, ampm = int(m.group(1)), m.group(2)
-            if ampm == "pm" and h != 12: h += 12
-            elif ampm == "am" and h == 12: h = 0
-            return f"{h:02d}:00"
+            if ampm == "pm" and h != 12:
+                h += 12
+            elif ampm == "am" and h == 12:
+                h = 0
+            return [f"{h:02d}:00"]
 
         m = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", lower)
         if m:
             h, mn = int(m.group(1)), int(m.group(2))
-            if h <= 12 and h != 0:
-                h += 12
-            return f"{h:02d}:{mn:02d}"
+            if h == 0 or h > 23:
+                return []
+            if h <= 12:
+                candidates = [f"{h:02d}:{mn:02d}"]
+                pm_hour = h if h == 12 else h + 12
+                pm_value = f"{pm_hour:02d}:{mn:02d}"
+                if pm_value not in candidates:
+                    candidates.append(pm_value)
+                return candidates
+            return [f"{h:02d}:{mn:02d}"]
 
-        return None
+        return []
+
+    def _extract_period(self, text: str) -> str:
+        lower = text.lower()
+        iso_match = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", lower)
+        if iso_match:
+            return iso_match.group(1)
+        if "yesterday" in lower or "last night" in lower:
+            return "yesterday"
+        return "today"
 
     async def _generate_response(
-        self, question: str, snapshot: ContextSnapshot, repo_summary: str | None, time_data: dict | None = None
+        self,
+        question: str,
+        snapshot: ContextSnapshot,
+        repo_summary: str | None,
+        time_data: dict | None = None,
+        *,
+        activity_context: str | None = None,
     ) -> str:
         if not self._llm:
             return self._fallback_response(snapshot)
@@ -410,17 +800,21 @@ Your reply:"""
         if snapshot.responsibilities:
             context_parts.append(f"RESPONSIBILITIES:\n{truncate(snapshot.responsibilities, 800)}")
 
-        # Priority: specific time > current activity > activity log
+        # Priority: exact matched activity > activity log
         has_live_events = False
-        events_near = self._get_events_near_time(question)
-        if events_near:
-            context_parts.append(events_near)
+        if activity_context:
+            context_parts.append(activity_context)
             has_live_events = True
-        elif self._is_current_query(question):
-            current = self._get_current_events()
-            if current:
-                context_parts.append(current)
+        else:
+            events_near = self._get_events_near_time(question)
+            if events_near:
+                context_parts.append(events_near)
                 has_live_events = True
+            elif self._is_current_query(question):
+                current = self._get_current_events()
+                if current:
+                    context_parts.append(current)
+                    has_live_events = True
 
         # Only include ACTIVITY_LOG when we don't have live event data
         if not has_live_events:

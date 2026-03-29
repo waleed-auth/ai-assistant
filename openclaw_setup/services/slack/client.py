@@ -96,11 +96,17 @@ class SlackNotifier:
         log("slack-notifier", f"Attempting screenshot upload from {fp}")
         if fp.exists():
             try:
-                await self._client.files_upload_v2(
+                await self._upload_client.files_upload_v2(
                     channel=channel_id,
                     thread_ts=thread_ts,
-                    file=str(fp),
-                    filename=fp.name,
+                    file_uploads=[
+                        {
+                            "file": str(fp),
+                            "filename": fp.name,
+                            "title": fp.stem,
+                            "alt_txt": "Screenshot relevant to the Slack reply",
+                        }
+                    ],
                 )
                 log("slack-notifier", f"Screenshot uploaded: {fp.name}")
             except SlackApiError as exc:

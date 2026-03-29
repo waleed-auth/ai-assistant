@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _UTC = timezone.utc
+
+# How many days of JSONL to include when generating context (today + yesterday)
+_CONTEXT_LOOKBACK_DAYS = 2
 
 from watchdog.events import FileSystemEventHandler, FileSystemEvent
 from watchdog.observers import Observer
@@ -72,7 +75,14 @@ class ObservationIndexer:
             return []
 
         cache = self._load_cache()
-        files = [f for f in raw_dir.iterdir() if f.suffix in (".json", ".jsonl")]
+
+        # Prefer recent daily files (activitywatch-YYYY-MM-DD.jsonl)
+        # Fall back to any .json/.jsonl if no daily files exist
+        daily_files = self._get_recent_daily_files(raw_dir)
+        if daily_files:
+            files = daily_files
+        else:
+            files = [f for f in raw_dir.iterdir() if f.suffix in (".json", ".jsonl")]
         records: list[ObservationRecord] = []
 
         for file_path in files:
@@ -117,6 +127,17 @@ class ObservationIndexer:
 
         self._save_cache(cache)
         return sorted(records, key=lambda r: r.timestamp, reverse=True)
+
+    def _get_recent_daily_files(self, raw_dir: Path) -> list[Path]:
+        """Get daily JSONL files for the last _CONTEXT_LOOKBACK_DAYS days."""
+        files: list[Path] = []
+        today = datetime.now(_UTC).date()
+        for i in range(_CONTEXT_LOOKBACK_DAYS):
+            d = today - timedelta(days=i)
+            fp = raw_dir / f"activitywatch-{d.isoformat()}.jsonl"
+            if fp.exists():
+                files.append(fp)
+        return files
 
     # ── Batch LLM summary ──
 

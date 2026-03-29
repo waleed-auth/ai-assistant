@@ -50,6 +50,19 @@ async def _capture_screenshot() -> str | None:
     return None
 
 
+def _parse_screenshot_timestamp(path: str) -> str | None:
+    """Convert screenshot filename back into an ISO UTC timestamp."""
+    name = Path(path).name
+    if not name.startswith("screenshot_") or not name.endswith(".png"):
+        return None
+    try:
+        ts = name.removeprefix("screenshot_").removesuffix(".png")
+        date_part, time_part = ts.split("T", 1)
+        return f"{date_part}T{time_part.replace('-', ':').rstrip('Z')}+00:00"
+    except Exception:
+        return None
+
+
 def _today_output_file() -> str:
     """Return date-stamped JSONL filename for today, e.g. activitywatch-2026-03-29.jsonl."""
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -185,6 +198,15 @@ async def _fetch_events_since(
     return [ev for ev in data if ev.get("timestamp", "") >= cutoff]
 
 
+async def _fetch_latest_event(client: httpx.AsyncClient, bucket_id: str) -> dict | None:
+    """Fetch the latest event from a bucket for heartbeat snapshots."""
+    url = f"{_aw_base_url()}/buckets/{bucket_id}/events?limit=5"
+    data = await _get_json(client, url)
+    if not isinstance(data, list) or not data:
+        return None
+    return max(data, key=lambda ev: ev.get("timestamp", ""))
+
+
 async def poll_loop() -> None:
     """Long-running loop: poll AW, write JSONL into raw observations dir."""
     raw_dir = Path(config.observation_raw_dir)
@@ -242,30 +264,38 @@ async def poll_loop() -> None:
             if all_events:
                 all_events.sort(key=lambda r: r["timestamp"])
 
-            # Capture screenshot and attach to the most recent window event.
-            # The screenshot shows what's on screen NOW — the most recent
-            # window-focus event (last after sorting) is the current window.
             screenshot_path = await _capture_screenshot()
-            if screenshot_path and all_events:
-                # Find the most recent window-focus event (the current foreground app)
-                closest = None
+            if screenshot_path:
+                latest_window = None
                 for e in reversed(all_events):
                     if (
                         e["event_type"] == "window-focus"
                         and e.get("window_title")
                         and e["app_name"] not in ("UserNotificationCenter", "loginwindow", "system")
                     ):
-                        closest = e
+                        latest_window = e
                         break
 
-                if closest:
-                    if closest["app_name"] in config.screenshot_exclude_apps:
-                        Path(screenshot_path).unlink(missing_ok=True)
-                    else:
-                        closest["screenshot_path"] = screenshot_path
-                        log("activitywatch", f"Screenshot attached: {closest['app_name']} — {closest.get('window_title', '')[:60]}")
+                if not latest_window:
+                    latest_raw = await _fetch_latest_event(client, window_bucket)
+                    if latest_raw:
+                        latest_window = _event_to_record(latest_raw, window_bucket)
+
+                if latest_window and latest_window["app_name"] not in config.screenshot_exclude_apps:
+                    snapshot = dict(latest_window)
+                    snapshot["timestamp"] = _parse_screenshot_timestamp(screenshot_path) or latest_window["timestamp"]
+                    snapshot["event_type"] = "window-snapshot"
+                    snapshot["screenshot_path"] = screenshot_path
+                    all_events.append(snapshot)
+                    log(
+                        "activitywatch",
+                        f"Screenshot snapshot saved: {snapshot['app_name']} — {snapshot.get('window_title', '')[:60]}",
+                    )
+                else:
+                    Path(screenshot_path).unlink(missing_ok=True)
 
             if all_events:
+                all_events.sort(key=lambda r: r["timestamp"])
                 new_lines = "\n".join(json.dumps(r) for r in all_events) + "\n"
                 with open(out_path, "a", encoding="utf-8") as f:
                     f.write(new_lines)

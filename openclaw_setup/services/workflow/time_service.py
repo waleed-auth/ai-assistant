@@ -70,6 +70,15 @@ class TimeBreakdown:
         }
 
 
+@dataclass
+class ActivityMatch:
+    target_time: datetime | None
+    matched_event: dict
+    nearby_events: list[dict]
+    screenshot_path: str | None
+    distance_seconds: float
+
+
 class TimeService:
     def __init__(self, raw_dir: str | None = None) -> None:
         self._raw_dir = raw_dir or config.observation_raw_dir
@@ -110,52 +119,100 @@ class TimeService:
         period: str = "today",
         target_time: str | None = None,
     ) -> str | None:
-        """Find the screenshot closest to the queried activity.
+        """Find the screenshot attached to the matched activity, not just nearest file time."""
+        match = self.find_activity_match(period=period, target_times=[target_time] if target_time else None, query=query)
+        if match and match.screenshot_path and Path(match.screenshot_path).exists():
+            return match.screenshot_path
 
-        Uses the screenshot's FILENAME timestamp (when it was actually captured)
-        for proximity matching, not the event timestamp (which may differ due
-        to polling batch timing).
-        """
         start_dt, end_dt = _resolve_period(period)
+        return self._find_screenshot_from_events(start_dt, end_dt, query, target_time)
 
-        # Strategy: scan screenshot files directly by filename timestamp
-        # This is more accurate than using event timestamps from JSONL
-        ss_dir = Path(config.screenshot_dir) if hasattr(config, 'screenshot_dir') else None
-        if not ss_dir or not ss_dir.exists():
-            # Fallback to event-based lookup
-            return self._find_screenshot_from_events(start_dt, end_dt, query, target_time)
+    def get_current_activity(self, *, max_age_seconds: int | None = None) -> ActivityMatch | None:
+        """Return the most recent persisted activity, preferring screenshot snapshots."""
+        lookback = max(max_age_seconds or 0, config.activitywatch_poll_seconds * 2, 900)
+        end = datetime.now(_UTC)
+        start = end - timedelta(seconds=lookback)
+        events = self._load_events(start, end)
+        candidates = [ev for ev in events if not _is_noise_event(ev)]
+        if not candidates:
+            return None
 
-        # Collect all screenshots with parsed capture times
-        screenshots: list[tuple[datetime, str]] = []
-        for f in ss_dir.glob("screenshot_*.png"):
-            cap_ts = _parse_screenshot_time(f.name)
-            if cap_ts and start_dt <= cap_ts <= end_dt:
-                screenshots.append((cap_ts, str(f)))
+        candidates.sort(
+            key=lambda ev: (
+                ev.get("event_type") == "window-snapshot",
+                bool(_event_screenshot_path(ev)),
+                ev["_parsed_ts"],
+            )
+        )
+        matched = candidates[-1]
+        screenshot = _choose_screenshot_for_match(matched, list(reversed(candidates)))
+        return ActivityMatch(
+            target_time=None,
+            matched_event=matched,
+            nearby_events=candidates[-20:],
+            screenshot_path=screenshot,
+            distance_seconds=0.0,
+        )
 
-        if not screenshots:
-            return self._find_screenshot_from_events(start_dt, end_dt, query, target_time)
+    def find_activity_match(
+        self,
+        *,
+        period: str = "today",
+        target_times: list[str] | None = None,
+        query: str | None = None,
+        window_minutes: int = 10,
+    ) -> ActivityMatch | None:
+        """Find the closest persisted activity for a specific time, keeping screenshot and text aligned."""
+        if not target_times:
+            return self.get_current_activity()
 
-        screenshots.sort(key=lambda x: x[0])
+        best_match: ActivityMatch | None = None
+        for target_time in target_times:
+            target_dt = _resolve_target_datetime(period, target_time)
+            if not target_dt:
+                continue
+            start_dt, end_dt = _resolve_period(period)
+            search_start = max(start_dt, target_dt - timedelta(minutes=window_minutes))
+            search_end = min(end_dt, target_dt + timedelta(minutes=window_minutes))
+            events = self._load_events(search_start, search_end)
+            candidates = [ev for ev in events if not _is_noise_event(ev)]
+            if not candidates:
+                continue
 
-        if target_time:
-            try:
-                h, m = int(target_time.split(":")[0]), int(target_time.split(":")[1])
-                today_pkt = datetime.now(_UTC).astimezone(_PKT).date()
-                target_dt = datetime.combine(today_pkt, datetime.min.time().replace(hour=h, minute=m), tzinfo=_PKT).astimezone(_UTC)
-                screenshots.sort(key=lambda x: abs((x[0] - target_dt).total_seconds()))
-                # Return the closest screenshot that still exists on disk
-                for _, path in screenshots:
-                    if Path(path).exists():
-                        return path
-                return None
-            except Exception:
-                pass
+            filtered = [ev for ev in candidates if _event_matches_query(ev, query)] if query else candidates
+            if not filtered:
+                filtered = candidates
 
-        # No target time — return most recent that exists
-        for _, path in reversed(screenshots):
-            if Path(path).exists():
-                return path
-        return None
+            matched = min(
+                filtered,
+                key=lambda ev: (
+                    abs((ev["_parsed_ts"] - target_dt).total_seconds()),
+                    0 if ev.get("event_type") == "window-snapshot" else 1,
+                    0 if _event_screenshot_path(ev) else 1,
+                ),
+            )
+            distance = abs((matched["_parsed_ts"] - target_dt).total_seconds())
+            screenshot = _choose_screenshot_for_match(matched, filtered)
+            match = ActivityMatch(
+                target_time=target_dt,
+                matched_event=matched,
+                nearby_events=filtered,
+                screenshot_path=screenshot,
+                distance_seconds=distance,
+            )
+
+            if (
+                best_match is None
+                or match.distance_seconds < best_match.distance_seconds
+                or (
+                    match.distance_seconds == best_match.distance_seconds
+                    and match.screenshot_path
+                    and not best_match.screenshot_path
+                )
+            ):
+                best_match = match
+
+        return best_match
 
     def _find_screenshot_from_events(
         self, start: datetime, end: datetime, query: str | None, target_time: str | None,
@@ -451,3 +508,61 @@ def _infer_project(app: str, title: str) -> str | None:
         return "Linear (project management)"
 
     return None
+
+
+def _resolve_target_datetime(period: str, target_time: str) -> datetime | None:
+    try:
+        h, m = int(target_time.split(":")[0]), int(target_time.split(":")[1])
+    except Exception:
+        return None
+
+    start, _ = _resolve_period(period)
+    local_day = start.astimezone(_PKT).date()
+    return datetime.combine(
+        local_day,
+        datetime.min.time().replace(hour=h, minute=m),
+        tzinfo=_PKT,
+    ).astimezone(_UTC)
+
+
+def _event_matches_query(event: dict, query: str | None) -> bool:
+    if not query:
+        return True
+    q = query.lower().strip()
+    return (
+        q in (event.get("window_title") or "").lower()
+        or q in (event.get("app_name") or "").lower()
+        or q in (_infer_project(event.get("app_name", ""), event.get("window_title", "")) or "").lower()
+    )
+
+
+def _event_screenshot_path(event: dict) -> str | None:
+    path = event.get("screenshot_path")
+    if path and Path(path).exists():
+        return str(path)
+    return None
+
+
+def _choose_screenshot_for_match(matched_event: dict, events: list[dict]) -> str | None:
+    direct = _event_screenshot_path(matched_event)
+    if direct:
+        return direct
+
+    same_app = [
+        ev for ev in events
+        if ev.get("app_name") == matched_event.get("app_name") and _event_screenshot_path(ev)
+    ]
+    if same_app:
+        same_app.sort(key=lambda ev: abs((ev["_parsed_ts"] - matched_event["_parsed_ts"]).total_seconds()))
+        return _event_screenshot_path(same_app[0])
+
+    with_screenshot = [ev for ev in events if _event_screenshot_path(ev)]
+    if with_screenshot:
+        with_screenshot.sort(key=lambda ev: abs((ev["_parsed_ts"] - matched_event["_parsed_ts"]).total_seconds()))
+        return _event_screenshot_path(with_screenshot[0])
+
+    return None
+
+
+def _is_noise_event(event: dict) -> bool:
+    return event.get("app_name") in _NOISE_APPS
