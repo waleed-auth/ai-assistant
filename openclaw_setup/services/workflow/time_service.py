@@ -22,6 +22,9 @@ _PKT = timezone(timedelta(hours=5))
 # Max gap between consecutive events before we assume the user was idle (5 min)
 _MAX_GAP_SECONDS = 300
 
+# Default duration for the last event in a period (no next event to measure gap)
+_DEFAULT_LAST_EVENT_SECONDS = 60
+
 # Apps to exclude from time tracking (noise)
 _NOISE_APPS = frozenset({
     "system", "UserNotificationCenter", "loginwindow",
@@ -109,23 +112,60 @@ class TimeService:
     ) -> str | None:
         """Find the screenshot closest to the queried activity.
 
-        Args:
-            query: Optional filter to match project/app/title.
-            period: Time period to search within.
-            target_time: Optional HH:MM in PKT to find the nearest screenshot to.
-
-        Returns:
-            Path to the screenshot file, or None.
+        Uses the screenshot's FILENAME timestamp (when it was actually captured)
+        for proximity matching, not the event timestamp (which may differ due
+        to polling batch timing).
         """
         start_dt, end_dt = _resolve_period(period)
-        events = self._load_events(start_dt, end_dt)
 
-        # Filter to events that have screenshots
+        # Strategy: scan screenshot files directly by filename timestamp
+        # This is more accurate than using event timestamps from JSONL
+        ss_dir = Path(config.screenshot_dir) if hasattr(config, 'screenshot_dir') else None
+        if not ss_dir or not ss_dir.exists():
+            # Fallback to event-based lookup
+            return self._find_screenshot_from_events(start_dt, end_dt, query, target_time)
+
+        # Collect all screenshots with parsed capture times
+        screenshots: list[tuple[datetime, str]] = []
+        for f in ss_dir.glob("screenshot_*.png"):
+            cap_ts = _parse_screenshot_time(f.name)
+            if cap_ts and start_dt <= cap_ts <= end_dt:
+                screenshots.append((cap_ts, str(f)))
+
+        if not screenshots:
+            return self._find_screenshot_from_events(start_dt, end_dt, query, target_time)
+
+        screenshots.sort(key=lambda x: x[0])
+
+        if target_time:
+            try:
+                h, m = int(target_time.split(":")[0]), int(target_time.split(":")[1])
+                today_pkt = datetime.now(_UTC).astimezone(_PKT).date()
+                target_dt = datetime.combine(today_pkt, datetime.min.time().replace(hour=h, minute=m), tzinfo=_PKT).astimezone(_UTC)
+                screenshots.sort(key=lambda x: abs((x[0] - target_dt).total_seconds()))
+                # Return the closest screenshot that still exists on disk
+                for _, path in screenshots:
+                    if Path(path).exists():
+                        return path
+                return None
+            except Exception:
+                pass
+
+        # No target time — return most recent that exists
+        for _, path in reversed(screenshots):
+            if Path(path).exists():
+                return path
+        return None
+
+    def _find_screenshot_from_events(
+        self, start: datetime, end: datetime, query: str | None, target_time: str | None,
+    ) -> str | None:
+        """Fallback: find screenshot via JSONL events."""
+        events = self._load_events(start, end)
         ss_events = [e for e in events if e.get("screenshot_path") and Path(e["screenshot_path"]).exists()]
         if not ss_events:
             return None
 
-        # If there's a query, prefer screenshots from matching events
         if query:
             q = query.lower()
             matching = [
@@ -137,20 +177,16 @@ class TimeService:
             if matching:
                 ss_events = matching
 
-        # If a target time is given (e.g. "3pm" → "15:00"), find the closest
         if target_time:
             try:
-                # Parse target as PKT time for today
                 h, m = int(target_time.split(":")[0]), int(target_time.split(":")[1])
                 today_pkt = datetime.now(_UTC).astimezone(_PKT).date()
                 target_dt = datetime.combine(today_pkt, datetime.min.time().replace(hour=h, minute=m), tzinfo=_PKT).astimezone(_UTC)
                 ss_events.sort(key=lambda e: abs((e["_parsed_ts"] - target_dt).total_seconds()))
+                return ss_events[0]["screenshot_path"]
             except Exception:
                 pass
 
-        # If sorted by target_time, first is closest. Otherwise, last is most recent.
-        if target_time:
-            return ss_events[0]["screenshot_path"] if ss_events else None
         return ss_events[-1]["screenshot_path"] if ss_events else None
 
     # ── Internal ──
@@ -161,8 +197,11 @@ class TimeService:
         if not raw_dir.exists():
             return []
 
+        # Prefer daily files that overlap the requested date range
+        files = self._get_relevant_files(raw_dir, start, end)
+
         events: list[dict] = []
-        for fp in raw_dir.iterdir():
+        for fp in files:
             if fp.suffix not in (".json", ".jsonl"):
                 continue
             try:
@@ -187,10 +226,51 @@ class TimeService:
         events.sort(key=lambda e: e["_parsed_ts"])
         return events
 
+    def _get_relevant_files(self, raw_dir: Path, start: datetime, end: datetime) -> list[Path]:
+        """Get files that might contain events in the [start, end] range.
+
+        Prefers daily files (activitywatch-YYYY-MM-DD.jsonl) covering the range.
+        Falls back to all files if no daily files exist.
+        """
+        # Collect daily files that overlap the date range
+        daily_files: list[Path] = []
+        d = start.date()
+        while d <= end.date():
+            fp = raw_dir / f"activitywatch-{d.isoformat()}.jsonl"
+            if fp.exists():
+                daily_files.append(fp)
+            d += timedelta(days=1)
+
+        if daily_files:
+            # Also include legacy file if it exists (transition period)
+            legacy = raw_dir / "activitywatch.jsonl"
+            if legacy.exists():
+                daily_files.append(legacy)
+            return daily_files
+
+        # No daily files — fall back to reading everything
+        return [f for f in raw_dir.iterdir() if f.suffix in (".json", ".jsonl")]
+
     def _compute_durations(self, events: list[dict]) -> list[TimeEntry]:
-        """Compute duration for each event based on gap to next event."""
+        """Compute duration for each event based on gap to next event.
+
+        Rules:
+        - Duration = time until the next NON-DUPLICATE event, capped at _MAX_GAP_SECONDS
+        - AFK events (noise apps) mark the end of a work span — don't count their time
+        - Last event gets a small default duration (60s) so single-event periods aren't 0
+        - Duplicate timestamps are deduplicated
+        """
+        # Deduplicate events with the same timestamp + app (polling overlap)
+        seen: set[str] = set()
+        deduped: list[dict] = []
+        for ev in events:
+            key = f"{ev.get('timestamp')}|{ev.get('app_name')}|{ev.get('window_title', '')}"
+            if key not in seen:
+                seen.add(key)
+                deduped.append(ev)
+
         entries: list[TimeEntry] = []
-        for i, ev in enumerate(events):
+        for i, ev in enumerate(deduped):
             app = ev.get("app_name", "unknown")
             if app in _NOISE_APPS:
                 continue
@@ -198,13 +278,20 @@ class TimeService:
             ts: datetime = ev["_parsed_ts"]
             title = ev.get("window_title") or ""
 
-            # Duration = time until next event, capped at _MAX_GAP_SECONDS
-            if i + 1 < len(events):
-                next_ts: datetime = events[i + 1]["_parsed_ts"]
+            # Find next event (skip noise to get accurate work duration)
+            duration = _DEFAULT_LAST_EVENT_SECONDS
+            for j in range(i + 1, len(deduped)):
+                next_ts: datetime = deduped[j]["_parsed_ts"]
                 gap = (next_ts - ts).total_seconds()
-                duration = min(gap, _MAX_GAP_SECONDS)
-            else:
-                duration = 0  # last event, no duration info
+                if gap <= 0:
+                    continue  # skip same-second events
+                next_app = deduped[j].get("app_name", "")
+                # If next event is AFK, cap the duration at the gap (user went idle)
+                if next_app in _NOISE_APPS:
+                    duration = min(gap, _MAX_GAP_SECONDS)
+                else:
+                    duration = min(gap, _MAX_GAP_SECONDS)
+                break
 
             if duration <= 0:
                 continue
@@ -305,6 +392,24 @@ def _resolve_period(period: str) -> tuple[datetime, datetime]:
             end = start + timedelta(days=1)
 
     return start, end
+
+
+def _parse_screenshot_time(filename: str) -> datetime | None:
+    """Parse capture time from screenshot filename like 'screenshot_2026-03-29T08-39-52Z.png'."""
+    try:
+        # Extract: 2026-03-29T08-39-52Z
+        ts_part = filename.replace("screenshot_", "").replace(".png", "")
+        # Convert dashes in time portion back to colons: 2026-03-29T08:39:52Z
+        # Format: YYYY-MM-DDTHH-MM-SSZ
+        parts = ts_part.split("T")
+        if len(parts) != 2:
+            return None
+        date_part = parts[0]  # 2026-03-29
+        time_part = parts[1].replace("-", ":").rstrip("Z")  # 08:39:52
+        iso = f"{date_part}T{time_part}+00:00"
+        return datetime.fromisoformat(iso)
+    except Exception:
+        return None
 
 
 def _infer_project(app: str, title: str) -> str | None:

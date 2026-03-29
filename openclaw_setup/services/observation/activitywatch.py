@@ -20,13 +20,15 @@ from ...shared.logger import log, log_error
 
 
 _AW_BASE = "http://localhost:5600/api/0"
-_OUTPUT_FILE = "activitywatch.jsonl"
 
 # How far back to look on first run (minutes)
 _INITIAL_LOOKBACK_MINUTES = 120
 
 # Screenshots older than this are cleaned up
 _MAX_SCREENSHOT_AGE_HOURS = 24
+
+# JSONL files older than this many days are auto-deleted
+_MAX_JSONL_AGE_DAYS = 7
 
 
 async def _capture_screenshot() -> str | None:
@@ -46,6 +48,41 @@ async def _capture_screenshot() -> str | None:
     if proc.returncode == 0 and path.exists():
         return str(path)
     return None
+
+
+def _today_output_file() -> str:
+    """Return date-stamped JSONL filename for today, e.g. activitywatch-2026-03-29.jsonl."""
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return f"activitywatch-{today}.jsonl"
+
+
+def _cleanup_old_jsonl() -> None:
+    """Delete JSONL files older than _MAX_JSONL_AGE_DAYS."""
+    raw_dir = Path(config.observation_raw_dir)
+    if not raw_dir.exists():
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(days=_MAX_JSONL_AGE_DAYS)
+    removed = 0
+    for f in raw_dir.glob("activitywatch-*.jsonl"):
+        try:
+            mtime = datetime.fromtimestamp(f.stat().st_mtime, tz=timezone.utc)
+            if mtime < cutoff:
+                f.unlink()
+                removed += 1
+        except Exception:
+            pass
+    # Also remove the legacy single file if it exists and is old
+    legacy = raw_dir / "activitywatch.jsonl"
+    if legacy.exists():
+        try:
+            mtime = datetime.fromtimestamp(legacy.stat().st_mtime, tz=timezone.utc)
+            if mtime < cutoff:
+                legacy.unlink()
+                removed += 1
+        except Exception:
+            pass
+    if removed:
+        log("activitywatch", f"Cleaned up {removed} old JSONL file(s)")
 
 
 def _cleanup_old_screenshots() -> None:
@@ -152,15 +189,21 @@ async def poll_loop() -> None:
     """Long-running loop: poll AW, write JSONL into raw observations dir."""
     raw_dir = Path(config.observation_raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
-    out_path = raw_dir / _OUTPUT_FILE
 
     last_check = datetime.now(timezone.utc) - timedelta(minutes=_INITIAL_LOOKBACK_MINUTES)
+
+    # Track already-written event keys to avoid duplicate rows in JSONL
+    _seen_keys: set[str] = set()
 
     log("activitywatch", f"Starting poller → {_aw_base_url()}, interval {_poll_interval()}s")
 
     async with httpx.AsyncClient() as client:
         while True:
             _cleanup_old_screenshots()
+            _cleanup_old_jsonl()
+
+            # Daily rotation: write to today's file
+            out_path = raw_dir / _today_output_file()
 
             window_bucket, afk_bucket = await _resolve_buckets(client)
             if not window_bucket:
@@ -182,34 +225,51 @@ async def poll_loop() -> None:
                     if rec:
                         all_events.append(rec)
 
-            # Capture a screenshot and attach to the latest window event
-            # that has a meaningful title (skip system/empty events)
+            # Deduplicate: skip events already written in a previous cycle
+            new_events: list[dict] = []
+            for rec in all_events:
+                key = f"{rec['timestamp']}|{rec['app_name']}|{rec.get('window_title', '')}"
+                if key not in _seen_keys:
+                    _seen_keys.add(key)
+                    new_events.append(rec)
+            all_events = new_events
+
+            # Prevent unbounded memory — trim oldest keys when set grows large
+            if len(_seen_keys) > 5000:
+                _seen_keys.clear()
+
+            # Sort events chronologically BEFORE screenshot attachment
+            if all_events:
+                all_events.sort(key=lambda r: r["timestamp"])
+
+            # Capture screenshot and attach to the most recent window event.
+            # The screenshot shows what's on screen NOW — the most recent
+            # window-focus event (last after sorting) is the current window.
             screenshot_path = await _capture_screenshot()
             if screenshot_path and all_events:
-                latest_window = next(
-                    (
-                        e for e in reversed(all_events)
-                        if e["event_type"] == "window-focus"
+                # Find the most recent window-focus event (the current foreground app)
+                closest = None
+                for e in reversed(all_events):
+                    if (
+                        e["event_type"] == "window-focus"
                         and e.get("window_title")
                         and e["app_name"] not in ("UserNotificationCenter", "loginwindow", "system")
-                    ),
-                    None,
-                )
-                if latest_window:
-                    # Privacy: skip if foreground app is excluded
-                    if latest_window["app_name"] in config.screenshot_exclude_apps:
+                    ):
+                        closest = e
+                        break
+
+                if closest:
+                    if closest["app_name"] in config.screenshot_exclude_apps:
                         Path(screenshot_path).unlink(missing_ok=True)
                     else:
-                        latest_window["screenshot_path"] = screenshot_path
-                        log("activitywatch", f"Screenshot attached: {latest_window['app_name']}")
+                        closest["screenshot_path"] = screenshot_path
+                        log("activitywatch", f"Screenshot attached: {closest['app_name']} — {closest.get('window_title', '')[:60]}")
 
             if all_events:
-                # Sort chronologically and append to the file so history is preserved.
-                all_events.sort(key=lambda r: r["timestamp"])
                 new_lines = "\n".join(json.dumps(r) for r in all_events) + "\n"
                 with open(out_path, "a", encoding="utf-8") as f:
                     f.write(new_lines)
-                log("activitywatch", f"Appended {len(all_events)} records to {out_path.name}")
+                log("activitywatch", f"Appended {len(all_events)} new records to {out_path.name}")
 
             last_check = datetime.now(timezone.utc)
             await asyncio.sleep(_poll_interval())

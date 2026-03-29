@@ -225,27 +225,11 @@ Your reply:"""
 
     def _find_relevant_screenshot(self, text: str) -> str | None:
         """Find nearest screenshot, optionally matching a mentioned time."""
-        lower = text.lower()
+        target_time = self._extract_target_time(text)
 
-        # Extract time if mentioned (e.g. "5:35 am", "3pm", "15:00")
-        target_time = None
-        m = re.search(r"(\d{1,2}):(\d{2})\s*(am|pm)", lower)
-        if m:
-            h, mn, ampm = int(m.group(1)), int(m.group(2)), m.group(3)
-            if ampm == "pm" and h != 12: h += 12
-            elif ampm == "am" and h == 12: h = 0
-            target_time = f"{h:02d}:{mn:02d}"
-        else:
-            m = re.search(r"(?<!\d)(\d{1,2})\s*(am|pm)", lower)
-            if m and int(m.group(1)) <= 12:
-                h, ampm = int(m.group(1)), m.group(2)
-                if ampm == "pm" and h != 12: h += 12
-                elif ampm == "am" and h == 12: h = 0
-                target_time = f"{h:02d}:00"
-            else:
-                m = re.search(r"(\d{1,2}):(\d{2})", lower)
-                if m:
-                    target_time = f"{m.group(1)}:{m.group(2)}"
+        # For "current" queries with no explicit time, use the very latest screenshot
+        if not target_time and self._is_current_query(text):
+            target_time = None  # find_nearest_screenshot returns most recent when no target
 
         try:
             return self._time_service.find_nearest_screenshot(
@@ -254,6 +238,163 @@ Your reply:"""
         except Exception as exc:
             log_error("context-service", "Screenshot lookup failed", exc)
             return None
+
+    def _is_current_query(self, text: str) -> bool:
+        """Detect if the user is asking about current/live activity."""
+        lower = text.lower()
+        # "what are you doing", "what am I working on", "currently", "right now"
+        current_phrases = (
+            "right now", "currently", "at the moment", "rn",
+            "what are you doing", "what am i doing", "what i am doing",
+            "what are you working", "what am i working", "what i am working",
+            "what's going on", "what you doing", "what u doing",
+            "doing right now", "working on now", "up to now",
+        )
+        return any(p in lower for p in current_phrases)
+
+    def _get_current_events(self) -> str | None:
+        """Fetch the most recent raw events (last 3 minutes) for live activity."""
+        from datetime import datetime, timedelta, timezone as tz
+        _PKT = tz(timedelta(hours=5))
+
+        try:
+            now = datetime.now(tz.utc)
+            start = now - timedelta(minutes=3)
+            events = self._time_service._load_events(start, now)
+            if not events:
+                return None
+            return self._format_events_for_llm(events, "CURRENT ACTIVITY (what is happening right now)", _PKT)
+        except Exception:
+            return None
+
+    def _get_events_near_time(self, text: str) -> str | None:
+        """If the user asks about a specific time, fetch raw events around that time.
+
+        Returns a formatted string of events, or None if no time mentioned.
+        """
+        from datetime import datetime, timedelta, timezone as tz
+        _PKT = tz(timedelta(hours=5))
+
+        target_time = self._extract_target_time(text)
+        if not target_time:
+            return None
+
+        try:
+            h, m = int(target_time.split(":")[0]), int(target_time.split(":")[1])
+            today_pkt = datetime.now(tz.utc).astimezone(_PKT).date()
+            target_dt = datetime.combine(today_pkt, datetime.min.time().replace(hour=h, minute=m), tzinfo=_PKT).astimezone(tz.utc)
+
+            # Load events in a 10-minute window around the target time
+            start = target_dt - timedelta(minutes=5)
+            end = target_dt + timedelta(minutes=5)
+            events = self._time_service._load_events(start, end)
+
+            if not events:
+                return None
+
+            return self._format_events_for_llm(events, f"EVENTS AROUND {h:02d}:{m:02d} PKT (what was actually happening)", _PKT)
+        except Exception:
+            return None
+
+    def _format_events_for_llm(self, events: list[dict], header: str, pkt_tz) -> str | None:
+        """Aggregate raw events into a concise summary for the LLM.
+
+        Instead of listing every rapid window switch, groups consecutive
+        same-app events and shows time ranges with unique window titles.
+        """
+        from datetime import timezone as tz
+
+        # Noise apps to skip
+        noise = {"system", "UserNotificationCenter", "loginwindow", "SystemUIServer", "Spotlight"}
+
+        # Deduplicate first
+        seen: set[str] = set()
+        deduped: list[dict] = []
+        for e in events:
+            app = e.get("app_name", "?")
+            if app in noise:
+                continue
+            title = e.get("window_title") or ""
+            ts_str = e.get("timestamp", "")
+            key = f"{ts_str}|{app}|{title}"
+            if key not in seen:
+                seen.add(key)
+                deduped.append(e)
+
+        if not deduped:
+            return None
+
+        # Group consecutive same-app events
+        groups: list[dict] = []
+        for e in deduped:
+            app = e.get("app_name", "?")
+            title = e.get("window_title") or ""
+            dt = e["_parsed_ts"].astimezone(pkt_tz)
+            has_ss = bool(e.get("screenshot_path"))
+
+            if groups and groups[-1]["app"] == app:
+                g = groups[-1]
+                g["end"] = dt
+                if title and title not in g["titles"]:
+                    g["titles"].append(title)
+                if has_ss:
+                    g["has_screenshot"] = True
+            else:
+                groups.append({
+                    "app": app,
+                    "start": dt,
+                    "end": dt,
+                    "titles": [title] if title else [],
+                    "has_screenshot": has_ss,
+                })
+
+        # Format grouped events (concise)
+        lines = [f"{header}:"]
+        for g in groups[-20:]:  # Cap at 20 groups
+            time_str = g["start"].strftime("%H:%M:%S")
+            if g["start"] != g["end"]:
+                time_str += f"-{g['end'].strftime('%H:%M:%S')}"
+
+            # Summarize titles — show up to 2 unique, truncated
+            title_strs = []
+            for t in g["titles"][:2]:
+                # Clean up long titles
+                cleaned = t[:100].rstrip(" -–—")
+                title_strs.append(cleaned)
+            if len(g["titles"]) > 2:
+                title_strs.append(f"+{len(g['titles']) - 2} more")
+
+            title_part = " | ".join(title_strs) if title_strs else "(no title)"
+            ss_marker = " [screenshot]" if g["has_screenshot"] else ""
+            lines.append(f"  {time_str} {g['app']} — {title_part}{ss_marker}")
+
+        return "\n".join(lines) if len(lines) > 1 else None
+
+    def _extract_target_time(self, text: str) -> str | None:
+        """Extract HH:MM (24h PKT) from user message. Same logic as _find_relevant_screenshot."""
+        lower = text.lower()
+        m = re.search(r"(\d{1,2}):(\d{2})\s*(am|pm)", lower)
+        if m:
+            h, mn, ampm = int(m.group(1)), int(m.group(2)), m.group(3)
+            if ampm == "pm" and h != 12: h += 12
+            elif ampm == "am" and h == 12: h = 0
+            return f"{h:02d}:{mn:02d}"
+
+        m = re.search(r"(?<!\d)(\d{1,2})\s*(am|pm)", lower)
+        if m and int(m.group(1)) <= 12:
+            h, ampm = int(m.group(1)), m.group(2)
+            if ampm == "pm" and h != 12: h += 12
+            elif ampm == "am" and h == 12: h = 0
+            return f"{h:02d}:00"
+
+        m = re.search(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", lower)
+        if m:
+            h, mn = int(m.group(1)), int(m.group(2))
+            if h <= 12 and h != 0:
+                h += 12
+            return f"{h:02d}:{mn:02d}"
+
+        return None
 
     async def _generate_response(
         self, question: str, snapshot: ContextSnapshot, repo_summary: str | None, time_data: dict | None = None
@@ -268,8 +409,24 @@ Your reply:"""
             context_parts.append(f"SKILLS:\n{truncate(snapshot.skills, 500)}")
         if snapshot.responsibilities:
             context_parts.append(f"RESPONSIBILITIES:\n{truncate(snapshot.responsibilities, 800)}")
-        if snapshot.activity_log:
-            context_parts.append(f"RECENT ACTIVITY:\n{truncate(snapshot.activity_log, 4000)}")
+
+        # Priority: specific time > current activity > activity log
+        has_live_events = False
+        events_near = self._get_events_near_time(question)
+        if events_near:
+            context_parts.append(events_near)
+            has_live_events = True
+        elif self._is_current_query(question):
+            current = self._get_current_events()
+            if current:
+                context_parts.append(current)
+                has_live_events = True
+
+        # Only include ACTIVITY_LOG when we don't have live event data
+        if not has_live_events:
+            if snapshot.activity_log:
+                context_parts.append(f"RECENT ACTIVITY:\n{truncate(snapshot.activity_log, 4000)}")
+
         if repo_summary:
             context_parts.append(f"REPO STATE:\n{repo_summary}")
         if time_data:
@@ -281,7 +438,13 @@ Your reply:"""
         prompt = f"""You are Waleed (washraf on Slack), full-stack AI engineer at Creator.fun / Authornate.
 Reply as yourself — short, casual, natural. First person. 1-3 sentences max.
 
-Your context includes your recent activity, time spent, and role. Use whichever is relevant to answer. If they ask about time — use the TIME DATA numbers naturally ("about 2 hours", not "7200 seconds"). If they ask what you're doing — use RECENT ACTIVITY. Never reveal you have a tracking system. Timezone is PKT (UTC+5), convert silently. Match their tone.
+IMPORTANT: If "EVENTS AROUND" or "CURRENT ACTIVITY" data is present below, it shows the EXACT apps and windows that were open. Base your answer ONLY on those events. Read the app names and window titles literally:
+- "Google Chrome — (88) Mercedes W211 Owner Review ... - YouTube" → watching a YouTube video about Mercedes W211
+- "Code — context_service.py — ai-assistant-openclaw" → editing context_service.py in VS Code
+- "Slack — channel-name" → chatting on Slack in that channel
+Do NOT rephrase these as generic "working on code" — be specific about what the window titles say.
+
+If no live event data is present, use RECENT ACTIVITY for general questions. For time questions, use TIME DATA numbers naturally ("about 2 hours", not "7200 seconds"). Never reveal you have a tracking system. Timezone is PKT (UTC+5), convert silently. Match their tone.
 
 If the user is asking about your activity, what you were doing, or what you worked on — append [SHOW_SCREENSHOT] at the end of your reply. Do NOT append it for greetings, skill questions, or general chat.
 
